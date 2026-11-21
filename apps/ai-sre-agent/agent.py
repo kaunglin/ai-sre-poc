@@ -100,6 +100,10 @@ HISTORY_DAYS = 7
 DASHBOARD_USERNAME = os.getenv("DASHBOARD_USERNAME", "").strip() or "admin"
 DASHBOARD_PASSWORD = _clean_env("DASHBOARD_PASSWORD")
 SESSION_MAX_AGE = 12 * 3600
+# Mark the session cookie Secure, so browsers only send it over HTTPS. Off by
+# default because the lab serves both http://…:18080 and https://…:18443, and a
+# Secure cookie would make sign-in silently fail on the HTTP port.
+SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").strip().lower() in ("1", "true", "yes")
 SESSION_SECRET = _clean_env("SESSION_SECRET")
 _SESSION_SECRET_GENERATED = not SESSION_SECRET
 if _SESSION_SECRET_GENERATED:
@@ -1201,7 +1205,7 @@ app.add_middleware(
     session_cookie="ai_sre_session",
     max_age=SESSION_MAX_AGE,
     same_site="strict",
-    https_only=False,  # local http://*.localhost; set True behind TLS
+    https_only=SESSION_COOKIE_SECURE,
 )
 
 

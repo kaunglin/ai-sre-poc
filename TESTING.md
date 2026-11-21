@@ -30,6 +30,18 @@ not against the agent's own status field.
 
 ## Before you start
 
+Every step in this guide can be run through `./scripts/lab.sh` (no arguments: a numbered
+menu). The raw commands below show what each step does.
+
+| Shortcut | Same as |
+|---|---|
+| `lab.sh status` | the baseline checks below, plus certificates |
+| `lab.sh test crashloop` / `oom` / `latency` / `db` | `scripts/chaos/<scenario>.sh` |
+| `lab.sh test load 300` | traffic for the latency and error-rate alerts, which need requests |
+| `lab.sh incidents 1` | the agent's incidents from the last hour (signs in for you) |
+| `lab.sh test reset` | `scripts/chaos/reset.sh` |
+| `lab.sh stop` / `start` | pause the lab between sessions — incidents and data are kept |
+
 Confirm a healthy baseline. Injecting a fault into an already-broken cluster teaches you
 nothing.
 
@@ -240,6 +252,18 @@ was designed around does not trigger its intended action.
 > execute. Earlier the dashboard still marked such incidents `RESOLVED`, reporting success
 > over an unchanged cluster. The Approve button is now hidden for `manual` and the status
 > goes to `FAILED` if a remediation reports no success.
+
+**Second run (2026-11-20), after the prompt began listing each action's parameters.** The
+container was not `OOMKilled` this time — Uvicorn's workers died and the parent exited
+`Completed` — so `PodOOMKilled` never fired. The agent saw `PodCrashLoopBackOff`,
+`PodNotReady` and `HighPodRestartRate` (auto-resolved). Both live incidents recommended
+`rollback_deployment` (confidence high, risk low); approving one restored the 256Mi limit.
+A valid fix, but still not `adjust_resources`, and the root cause never named the 32Mi
+limit.
+
+> ⚠️ **Approve only one of them.** Both incidents target the same deployment. A second
+> `rollback_deployment` rolls back from the restored revision to the one before it — the
+> 32Mi one — and re-breaks the service. Reject the duplicate.
 
 Fix it by hand and let the alert clear:
 ```bash
@@ -585,15 +609,15 @@ lsof -nP -iTCP:8080 -sTCP:LISTEN
 
 ### Cannot browse to http://ai-sre.localhost
 
-Almost always a missing port. The k3d load balancer publishes ingress-nginx on host port
-**18080**, not 80:
+Almost always a missing port. The k3d load balancer publishes ingress-nginx on host ports
+**18443** (HTTPS) and **18080** (HTTP), not 443/80:
 
 ```bash
-docker port k3d-ai-sre-poc-serverlb        # 80/tcp -> 0.0.0.0:18080
+docker port k3d-ai-sre-poc-serverlb        # 443/tcp -> 0.0.0.0:18443, 80/tcp -> 0.0.0.0:18080
 ```
 
-So the URL is `http://ai-sre.localhost:18080`. Without the port the browser tries port 80
-on 127.0.0.1 and gets connection refused.
+So the URL is `https://ai-sre.localhost:18443` (or `http://ai-sre.localhost:18080`). Without
+the port the browser tries 443/80 on 127.0.0.1 and gets connection refused.
 
 **Do not add `ai-sre.localhost` to `/etc/hosts`.** macOS hard-maps `*.localhost` to
 127.0.0.1 in its resolver, so the entry is ignored — and if it ever were honoured, it
@@ -660,6 +684,29 @@ delete the database file and restart:
 kubectl exec -n ai-sre-agent deploy/ai-sre-agent -- rm -f /data/incidents.db /data/incidents.db-wal /data/incidents.db-shm
 kubectl rollout restart deployment/ai-sre-agent -n ai-sre-agent
 ```
+
+### "Your connection is not private" on https://…:18443
+
+Expected until you trust the lab's CA — the certificates are real and valid, but signed by
+a root only this cluster knows. Check one:
+
+```bash
+kubectl -n cert-manager get secret local-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/ai-sre-ca.crt
+curl -s -o /dev/null -w '%{http_code}\n' --cacert /tmp/ai-sre-ca.crt https://ai-sre.localhost:18443/login   # 200
+```
+
+Then `./scripts/lab.sh trust-ca` (macOS keychain; restart the browser). Firefox needs the
+CA imported in its own settings. If a certificate is missing rather than untrusted, the
+browser shows nginx's "Kubernetes Ingress Controller Fake Certificate" — check
+`kubectl get certificate -A` and that `clusterissuer/local-ca` is Ready.
+
+### `lab.sh start` prints "serverlb failed to get ready"
+
+k3d's load balancer starts before the agent nodes, crash-loops for a few seconds on
+upstreams it cannot resolve yet, and k3d's `--wait` gives up. The cluster recovers on its
+own; `lab.sh start` treats this as a warning, waits for the API and nodes itself, and
+carries on. Only if it then says the API did not come up within 3 minutes is something
+wrong — check `docker ps -a --filter name=k3d-ai-sre-poc`.
 
 ### Webhook calls are rejected with 401
 

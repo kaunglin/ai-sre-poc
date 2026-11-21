@@ -1,10 +1,14 @@
 # =============================================================================
 # Ingress for the observability stack.
 #
-# Reachable on the k3d load balancer's host port 18080:
-#   http://grafana.localhost:18080       (admin / admin)
-#   http://prometheus.localhost:18080
-#   http://alertmanager.localhost:18080
+# HTTPS on the k3d load balancer's host port 18443 (plain HTTP on 18080 too):
+#   https://grafana.localhost:18443       (admin / admin)
+#   https://prometheus.localhost:18443
+#   https://alertmanager.localhost:18443
+#
+# One certificate (monitoring-tls) covers all three hosts as SANs. Per-host
+# names rather than *.localhost: many browsers reject a wildcard directly
+# under a single-label name like localhost.
 #
 # Browsers resolve *.localhost to 127.0.0.1, so no /etc/hosts entry is needed.
 # An Ingress must live in the same namespace as the Service it targets, which
@@ -17,8 +21,14 @@ metadata:
   namespace: monitoring
   labels:
     app.kubernetes.io/part-of: ai-sre-poc
+  annotations:
+    cert-manager.io/cluster-issuer: local-ca
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
 spec:
   ingressClassName: nginx
+  tls:
+    - hosts: [grafana.localhost, prometheus.localhost, alertmanager.localhost]
+      secretName: monitoring-tls
   rules:
     - host: grafana.localhost
       http:

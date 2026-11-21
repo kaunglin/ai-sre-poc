@@ -91,6 +91,7 @@ Senior Cloud DevOps roles. The entire stack runs locally on a laptop using k3d (
 | K8s cluster        | k3d (k3s in Docker)                       | 1 server + 3 agent nodes                    |
 | Container registry | k3d built-in registry                     | localhost:5111 / k3d-ai-sre-registry:5111   |
 | Ingress            | ingress-nginx                             | Helm chart, replaces default traefik         |
+| TLS                | cert-manager v1.21.3 + local CA           | Self-signed root → `local-ca` ClusterIssuer; HTTPS on :18443 |
 | App framework      | Python 3.12 + FastAPI                     | All three services                           |
 | Database           | PostgreSQL 16 (alpine)                    | In-cluster, emptyDir volume                  |
 | Cache              | Redis 7 (alpine)                          | In-cluster                                   |
@@ -158,6 +159,8 @@ ai-sre-poc/
 │   │   └── all.yaml                             # RBAC, ConfigMap, Deployment, Service (NO Secret — see below)
 │   ├── alerting/
 │   │   └── prometheus-rules.yaml                # PrometheusRule CRDs for custom alerts
+│   ├── cert-manager/
+│   │   └── issuers.yaml                         # Self-signed bootstrap → local-ca root → local-ca ClusterIssuer
 │   ├── ingress/
 │   │   ├── apps.yaml                            # orders.localhost
 │   │   ├── monitoring.yaml                      # grafana / prometheus / alertmanager.localhost
@@ -168,10 +171,13 @@ ai-sre-poc/
 ├── helm-values/                                 # Helm chart value overrides
 │   ├── kube-prometheus-stack-values.yaml         # AlertManager webhook config, scrape settings
 │   ├── loki-values.yaml                          # Loki + Promtail config
-│   └── argocd-values.yaml                        # ArgoCD minimal config for local
+│   ├── argocd-values.yaml                        # ArgoCD minimal config for local
+│   └── cert-manager-values.yaml                  # CRDs with the chart, small resource requests
 │
 ├── scripts/                                     # Setup and operational scripts
+│   ├── lab.sh                                    # ONE ENTRY POINT: setup/start/stop, ArgoCD, tests, URLs (menu if no args)
 │   ├── setup-cluster.sh                          # Creates k3d cluster + local registry
+│   ├── setup-cert-manager.sh                     # Installs cert-manager + the lab's local CA
 │   ├── setup-observability.sh                    # Installs Prometheus, Grafana, Loki, AlertManager
 │   ├── setup-argocd.sh                           # Installs ArgoCD (+ Application if $GIT_REPO_URL set)
 │   ├── deploy-apps.sh                            # Builds images, pushes to registry, deploys apps
@@ -261,7 +267,10 @@ this lives in the app rather than in a manifest.
 
 Simple web UI that proxies API calls to the order-service.
 Serves an HTML dashboard at `/` with order list, create form, and health indicator.
-All `/api/*` requests are proxied to `ORDER_SERVICE_URL`.
+All `/api/*` requests are proxied to `ORDER_SERVICE_URL` **with the `/api` prefix kept**
+(`/api/orders` → `order-service/api/orders`); `/api/health` maps to `/readyz`. An earlier
+version stripped the prefix, so the order list and create form returned 404 — the app had
+never stored an order through its own UI until this was fixed (found by `lab.sh test load`).
 
 ### AI SRE Agent (`apps/ai-sre-agent/agent.py`)
 
@@ -459,8 +468,8 @@ per incident and is kept in `localStorage`, so the 5-second refresh — which re
 the list — does not undo it. The maximised view re-renders on each refresh too, so a
 status change shows up while you read.
 
-**Access:** an Ingress (`ai-sre.localhost`, via ingress-nginx on host port 18080) rather
-than a port-forward. A port-forward is a single TCP tunnel bound to one pod and dies when
+**Access:** an Ingress (`ai-sre.localhost`, via ingress-nginx — HTTPS on host port 18443,
+HTTP on 18080) rather than a port-forward. A port-forward is a single TCP tunnel bound to one pod and dies when
 that pod is replaced — which is exactly when a remediation is being watched.
 
 **RBAC:** The agent runs with a ServiceAccount that has:
@@ -619,7 +628,7 @@ deployment patch can fix.
 
 | Service        | Command                                                                   | URL                     |
 |----------------|---------------------------------------------------------------------------|-------------------------|
-| **AI SRE Agent** | *(Ingress — no port-forward)*                                          | **http://ai-sre.localhost:18080** |
+| **AI SRE Agent** | *(Ingress — no port-forward)*                                          | **https://ai-sre.localhost:18443** |
 | Grafana        | `kubectl port-forward -n monitoring svc/kube-prometheus-stack-grafana 3000:80` | http://localhost:3000   |
 | Prometheus     | `kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090` | http://localhost:9090   |
 | AlertManager   | `kubectl port-forward -n monitoring svc/kube-prometheus-stack-alertmanager 9093:9093` | http://localhost:9093   |
@@ -628,7 +637,8 @@ deployment patch can fix.
 | Order Service  | `kubectl port-forward -n apps svc/order-service 8000:8000`              | http://localhost:8000   |
 
 The k3d load balancer publishes ingress-nginx on host ports **18080/18443**, deliberately
-clear of the 8080/8443 used by the port-forwards above. The agent is reached through an
+clear of the 8080/8443 used by the port-forwards above. `./scripts/lab.sh urls` prints every
+Ingress URL. The agent is reached through an
 Ingress on that LB rather than a port-forward: a port-forward is one TCP tunnel bound to a
 single pod and dies whenever that pod is replaced — i.e. right when a remediation runs.
 
@@ -651,6 +661,7 @@ single pod and dies whenever that pod is replaced — i.e. right when a remediat
 | `DASHBOARD_USERNAME`| `admin`                                                         | No       |
 | `DASHBOARD_PASSWORD`| (none — sign-in refused)                                        | Yes, to sign in |
 | `SESSION_SECRET`    | random per process (restarts sign everyone out)                 | No       |
+| `SESSION_COOKIE_SECURE` | `false` (cookie sent over HTTP and HTTPS)                   | No       |
 | `WEBHOOK_TOKEN`     | (none — webhook unauthenticated, warning logged)                | Recommended |
 | `DATA_DIR`          | `/data`                                                         | No       |
 
@@ -720,15 +731,63 @@ single pod and dies whenever that pod is replaced — i.e. right when a remediat
 
 ## Setup sequence
 
-Scripts must be run in this order:
+`./scripts/lab.sh setup` runs these in order (and asks before deleting an existing lab):
 
 ```
 1. scripts/setup-cluster.sh        → k3d cluster + registry + ingress-nginx
-2. scripts/setup-observability.sh  → Prometheus + Grafana + Loki + AlertManager + alert rules
-3. scripts/setup-argocd.sh         → ArgoCD (set GIT_REPO_URL to register the Application)
-4. scripts/deploy-apps.sh          → Build images + deploy PostgreSQL, Redis, order-service, frontend
-5. scripts/deploy-ai-agent.sh      → Build + deploy AI SRE agent (needs OPENAI_API_KEY env var)
+2. scripts/setup-cert-manager.sh   → cert-manager + local CA (before anything creates an Ingress)
+3. scripts/setup-observability.sh  → Prometheus + Grafana + Loki + AlertManager + alert rules
+4. scripts/setup-argocd.sh         → ArgoCD (set GIT_REPO_URL to register the Application)
+5. scripts/deploy-apps.sh          → Build images + deploy PostgreSQL, Redis, order-service, frontend
+6. scripts/deploy-ai-agent.sh      → Build + deploy AI SRE agent (needs OPENAI_API_KEY env var)
 ```
+
+### HTTPS: cert-manager with a local CA
+
+Let's Encrypt cannot issue for `*.localhost` (not a public domain), so cert-manager is its
+own CA: a `selfsigned-bootstrap` ClusterIssuer signs one 10-year root (`local-ca`, in the
+`cert-manager` namespace), and the `local-ca` CA ClusterIssuer signs everything else. Each
+Ingress opts in with `cert-manager.io/cluster-issuer: local-ca` plus a `tls:` block, and
+cert-manager's ingress-shim creates and renews the certificate (90-day leaf certs).
+
+- **Five certificates:** `ai-sre-tls`, `orders-tls`, `argocd-tls`, and `monitoring-tls`
+  (one cert, three SANs: grafana, prometheus, alertmanager), plus the CA itself.
+- **Per-host names, no `*.localhost` wildcard** — many browsers reject a wildcard directly
+  under a single-label name.
+- **`ssl-redirect: "false"` on every Ingress.** With a `tls:` block nginx redirects HTTP to
+  HTTPS — to port 443, which k3d does not publish (it is 18443). The redirect would land on
+  a dead port, so both ports serve directly instead.
+- **ArgoCD needs `--insecure`** (already set) for edge termination: the Ingress forwards
+  plain HTTP, and ArgoCD's own TLS would redirect that back to HTTPS in a loop.
+- **The agent's cookie is not `Secure` by default** (`SESSION_COOKIE_SECURE=false`): a
+  Secure cookie is never sent over `http://…:18080`, so sign-in there would fail silently.
+  Set it `true` to make the dashboard HTTPS-only.
+- **Browsers warn until the root is trusted** — `lab.sh trust-ca` adds it to the macOS
+  System keychain (Firefox has its own store). Pointing the Ingress annotations at an ACME
+  ClusterIssuer is the only change a real domain would need.
+- cert-manager is installed with CRDs from the chart (`crds.keep: true`) and **no
+  ServiceMonitor** — it is installed before kube-prometheus-stack, whose CRD it would need.
+
+### Day-to-day operation: `scripts/lab.sh`
+
+One entry point over the individual scripts (which still work on their own). No arguments
+opens a numbered `select` menu; every entry is also a subcommand — `setup`, `start`,
+`stop`, `status`, `urls`, `argocd start|stop|status`, `test
+alert|crashloop|oom|latency|db|load [N]|reset`, `incidents [HOURS]`, `password`,
+`trust-ca`, `untrust-ca`. Written for macOS's bash 3.2.
+
+- **`stop`/`start`** use `k3d cluster stop/start` (plus the registry container), so every
+  volume — incident history included — survives. `k3d cluster start --wait` can *fail* on
+  restart with "serverlb failed to get ready": the load balancer starts before the agents
+  and crash-loops briefly on upstreams it cannot resolve, then recovers. `start` therefore
+  treats a k3d error as non-fatal, waits for the API and nodes itself, then waits for every
+  Deployment *and* StatefulSet (Loki, Prometheus, AlertManager have no `Available`
+  condition) and finally for the agent's URL to answer.
+- **`argocd stop`** scales every ArgoCD Deployment and StatefulSet to zero (config kept;
+  `argocd.localhost` returns 503); `argocd start` scales back to 1 and waits for the UI —
+  pods report Ready a few seconds before the Ingress routes to them.
+- **`test …` / `incidents` / `password`** sign in to the agent API with the password from
+  the Secret, passed through a process-substituted file rather than argv.
 
 After setup, the full incident response loop is:
 ```

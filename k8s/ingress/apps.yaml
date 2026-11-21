@@ -1,5 +1,11 @@
 # =============================================================================
-# Ingress for the demo application — http://orders.localhost:18080
+# Ingress for the demo application — https://orders.localhost:18443
+# (plain http://orders.localhost:18080 still works)
+#
+# TLS: cert-manager issues orders-tls from the local-ca ClusterIssuer
+# (k8s/cert-manager/issuers.yaml). ssl-redirect is off on every Ingress in this
+# lab: nginx's redirect would point at port 443, but k3d publishes HTTPS on
+# 18443, so a redirect would land on a dead port.
 #
 # The frontend proxies /api/* through to order-service, so order-service needs
 # no Ingress of its own. Use a port-forward if you want to hit its fault
@@ -13,8 +19,14 @@ metadata:
   labels:
     app: frontend
     app.kubernetes.io/part-of: ai-sre-poc
+  annotations:
+    cert-manager.io/cluster-issuer: local-ca
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
 spec:
   ingressClassName: nginx
+  tls:
+    - hosts: [orders.localhost]
+      secretName: orders-tls
   rules:
     - host: orders.localhost
       http:

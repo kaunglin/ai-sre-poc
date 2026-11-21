@@ -1,0 +1,61 @@
+# =============================================================================
+# Local certificate authority for the lab's HTTPS Ingresses.
+#
+# Let's Encrypt cannot issue for *.localhost (it is not a public domain), so
+# cert-manager acts as its own CA:
+#
+#   selfsigned-bootstrap  ──signs──▶  local-ca (root CA certificate, 10 years)
+#   local-ca ClusterIssuer ──signs──▶  one certificate per Ingress
+#
+# Every Ingress opts in with the annotation cert-manager.io/cluster-issuer:
+# local-ca and a tls: block; cert-manager creates and renews the certificate.
+#
+# Browsers do not know this root, so they warn until you trust it once — see
+# "HTTPS" in README.md. Swapping local-ca for a Let's Encrypt ACME issuer is
+# the only change a real domain would need.
+#
+# Requires cert-manager (scripts/setup-cert-manager.sh installs it).
+# =============================================================================
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned-bootstrap
+  labels:
+    app.kubernetes.io/part-of: ai-sre-poc
+spec:
+  # Used once, to sign the root CA below. Nothing else should reference it.
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: local-ca
+  # A ClusterIssuer reads its CA secret from cert-manager's own namespace.
+  namespace: cert-manager
+  labels:
+    app.kubernetes.io/part-of: ai-sre-poc
+spec:
+  isCA: true
+  commonName: AI SRE PoC Local CA
+  subject:
+    organizations: ["AI SRE PoC (local lab)"]
+  secretName: local-ca
+  duration: 87600h      # 10 years — re-trusting a new root is a manual step
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: local-ca
+  labels:
+    app.kubernetes.io/part-of: ai-sre-poc
+spec:
+  ca:
+    secretName: local-ca

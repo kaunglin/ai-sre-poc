@@ -1,0 +1,38 @@
+# cert-manager Helm values — local lab
+#
+# Installed by scripts/setup-cert-manager.sh (chart pinned there).
+
+# Install the CRDs with the chart, so a single `helm upgrade --install` is
+# enough and an uninstall does not silently leave orphaned CRDs behind.
+crds:
+  enabled: true
+  keep: true   # keep CRDs (and so every Certificate) if the release is removed
+
+# Small footprint: the lab has a handful of certificates, renewed rarely.
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
+webhook:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      memory: 64Mi
+cainjector:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+# No ServiceMonitor: cert-manager is installed before kube-prometheus-stack,
+# so the ServiceMonitor CRD does not exist yet and the install would fail.
+prometheus:
+  enabled: true
+  servicemonitor:
+    enabled: false

@@ -171,7 +171,9 @@ loadOrders();checkHealth();setInterval(loadOrders,10000);setInterval(checkHealth
 @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy(request: Request, path: str):
     async with httpx.AsyncClient(timeout=30) as client:
-        url = f"{ORDER_SERVICE_URL}/{path}"
+        # order-service serves its API under /api too, so keep the prefix.
+        # Dropping it sent /api/orders to /orders and 404'd the whole UI.
+        url = f"{ORDER_SERVICE_URL}/api/{path}"
         if path == "health":
             url = f"{ORDER_SERVICE_URL}/readyz"
 

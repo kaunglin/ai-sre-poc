@@ -149,16 +149,40 @@ Implementation detail is in **[CLAUDE.md](CLAUDE.md)**.
 kubectl, Helm 3 or 4, and an OpenAI **or** Anthropic API key. Around 6 GB of free RAM.
 
 ```bash
-export OPENAI_API_KEY="sk-..."      # same shell for every step below
+export OPENAI_API_KEY="sk-..."      # same shell as the setup command
+./scripts/lab.sh setup              # everything below, in order (~15 min)
+```
 
+`lab.sh setup` runs the six setup scripts in order. Each one is idempotent and still works
+on its own:
+
+```bash
 ./scripts/setup-cluster.sh          # k3d cluster + registry + ingress-nginx
+./scripts/setup-cert-manager.sh     # cert-manager + the lab's local CA (HTTPS)
 ./scripts/setup-observability.sh    # Prometheus, Grafana, AlertManager, alert rules, Loki
 ./scripts/setup-argocd.sh           # ArgoCD (set GIT_REPO_URL to register the Application)
 ./scripts/deploy-apps.sh            # PostgreSQL, Redis, order-service, frontend
 ./scripts/deploy-ai-agent.sh        # the agent
 ```
 
-Each script is idempotent. Step 2 is the slow one (5–8 minutes).
+`setup-observability.sh` is the slow one (5–8 minutes).
+
+### Day-to-day: `lab.sh`
+
+`./scripts/lab.sh` with no arguments opens a numbered menu; every option is also a command:
+
+| Command | What it does |
+|---|---|
+| `lab.sh start` / `stop` | Start or stop the cluster and registry. Stopping keeps all data and incidents |
+| `lab.sh status` | Nodes, ready pods per namespace, certificates |
+| `lab.sh urls` / `password` | Every URL, and the dashboard password |
+| `lab.sh argocd start` / `stop` | Scale ArgoCD up, or to zero to save RAM (the cluster keeps running) |
+| `lab.sh test alert` | Synthetic alert through the agent — changes nothing in the cluster |
+| `lab.sh test crashloop` / `oom` / `latency` / `db` | Run a chaos scenario |
+| `lab.sh test load [N]` | Send N requests to the order app (latency/error alerts need traffic) |
+| `lab.sh test reset` | Undo every scenario |
+| `lab.sh incidents [HOURS]` | List the agent's incidents (max 168 hours) |
+| `lab.sh trust-ca` / `untrust-ca` | Trust the lab's CA on this Mac so HTTPS has no warning |
 
 To use Claude instead of OpenAI, export `ANTHROPIC_API_KEY` and set
 `LLM_PROVIDER: "anthropic"` in `k8s/ai-sre-agent/all.yaml`. Both SDKs ship in the image.
@@ -169,24 +193,37 @@ the logs the agent collected, and lets you minimise or maximise each incident.
 
 ### Access
 
-Everything is served by ingress-nginx on host port **18080** — no port-forwards. Browsers
-resolve `*.localhost` to 127.0.0.1, so there is nothing to add to `/etc/hosts`.
+Everything is served by ingress-nginx — HTTPS on host port **18443**, plain HTTP on **18080**.
+No port-forwards, and nothing to add to `/etc/hosts`: browsers resolve `*.localhost` to
+127.0.0.1.
 
 | Service | URL | Credentials |
 |---|---|---|
-| **AI SRE Agent** | http://ai-sre.localhost:18080 | admin / below |
-| **Order app** | http://orders.localhost:18080 | — |
-| **Grafana** | http://grafana.localhost:18080 | admin / admin |
-| **Prometheus** | http://prometheus.localhost:18080 | — |
-| **AlertManager** | http://alertmanager.localhost:18080 | — |
-| **ArgoCD** | http://argocd.localhost:18080 | admin / below |
+| **AI SRE Agent** | https://ai-sre.localhost:18443 | admin / below |
+| **Order app** | https://orders.localhost:18443 | — |
+| **Grafana** | https://grafana.localhost:18443 | admin / admin |
+| **Prometheus** | https://prometheus.localhost:18443 | — |
+| **AlertManager** | https://alertmanager.localhost:18443 | — |
+| **ArgoCD** | https://argocd.localhost:18443 | admin / below |
+
+Swap `https://…:18443` for `http://…:18080` for plain HTTP; both always work.
+
+**HTTPS and the browser warning.** cert-manager issues every certificate from the lab's
+own CA (Let's Encrypt cannot issue for `*.localhost`). Browsers don't know that CA, so
+they show "Your connection is not private" until you trust it once:
+
+```bash
+./scripts/lab.sh trust-ca      # adds it to the macOS System keychain (asks for sudo)
+```
+
+Firefox keeps its own certificate store — import the CA there separately. `lab.sh
+untrust-ca` removes it again.
 
 The AI SRE dashboard password is generated on the first deploy and kept on redeploys
 (export `DASHBOARD_PASSWORD` before deploying to choose your own):
 
 ```bash
-kubectl -n ai-sre-agent get secret ai-sre-agent-secret \
-  -o jsonpath='{.data.DASHBOARD_PASSWORD}' | base64 -d; echo
+./scripts/lab.sh password
 ```
 
 ArgoCD's admin password:
@@ -196,8 +233,8 @@ kubectl -n argocd get secret argocd-initial-admin-secret \
   -o jsonpath='{.data.password}' | base64 -d; echo
 ```
 
-> **Don't omit the `:18080`.** The k3d load balancer publishes there rather than on port
-> 80, leaving 8080/8443 free for port-forwards. Without the port you get "connection
+> **Don't omit the port.** The k3d load balancer publishes on 18443/18080 rather than
+> 443/80, leaving 8443/8080 free for port-forwards. Without the port you get "connection
 > refused", which looks like a cluster problem but isn't.
 
 ---
@@ -208,11 +245,12 @@ Four chaos scenarios break the application in different ways so you can watch th
 diagnose and repair each one.
 
 ```bash
-./scripts/chaos/inject-crashloop.sh   # bad image tag
-./scripts/chaos/inject-oom.sh         # memory limit too low
-./scripts/chaos/inject-latency.sh     # 3s added to every request
-./scripts/chaos/break-db.sh           # simulated DB outage
-./scripts/chaos/reset.sh              # back to healthy
+./scripts/lab.sh test crashloop   # bad image tag
+./scripts/lab.sh test oom         # memory limit too low
+./scripts/lab.sh test latency     # 3s added to every request (then: lab.sh test load 300)
+./scripts/lab.sh test db          # simulated DB outage
+./scripts/lab.sh incidents 1      # what the agent has seen in the last hour
+./scripts/lab.sh test reset       # back to healthy
 ```
 
 **→ [TESTING.md](TESTING.md)** has the full walkthrough: what each scenario actually
@@ -231,9 +269,13 @@ apps/
 k8s/
   apps/  ai-sre-agent/     # workloads, RBAC, ServiceMonitors
   alerting/                # 9 custom alert rules
-  ingress/  argocd/        # Ingress per namespace, GitOps Application
-helm-values/               # Prometheus, Loki, ArgoCD chart overrides
-scripts/                   # setup, deploy, chaos
+  ingress/  argocd/        # Ingress per namespace (HTTPS), GitOps Application
+  cert-manager/            # the lab's local CA and ClusterIssuers
+helm-values/               # Prometheus, Loki, ArgoCD, cert-manager chart overrides
+scripts/
+  lab.sh                   # one entry point: start/stop, ArgoCD, tests, URLs
+  setup-*.sh deploy-*.sh   # the individual steps lab.sh runs
+  chaos/                   # fault-injection scenarios
 README.md  TESTING.md  CLAUDE.md
 ```
 
